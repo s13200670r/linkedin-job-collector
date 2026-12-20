@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.local/
+run_logs/
+job_data/
+page_samples/captures/
+page_samples/my sample/
+*.egg-info/
+dist/
+build/
+shortlist/
+candidate_profile.md
+outputs/

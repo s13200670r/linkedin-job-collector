@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linkedin-job-analyzer"
+version = "0.1.0"
+description = "Local LinkedIn Jobs collector with SQLite history and language filtering"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+  "playwright>=1.50.0",
+  "python-dotenv>=1.0.1",
+  "rich>=14.0,<15",
+  "langdetect>=1.0.9,<2",
+]
+
+[project.optional-dependencies]
+ai = ["openai>=2.0.0"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+job-analyzer = "job_analyzer.cli:main"
+job-analyzer-capture = "job_analyzer.sample_pages:main"
+
+[tool.setuptools.packages.find]
+include = ["job_analyzer*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
