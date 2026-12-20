@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 from datetime import datetime, timezone
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from .config import ROOT_DIR
+from . import ai_analysis
+from .config import ROOT_DIR, load_env
 from .linkedin import LinkedInAccessError, LinkedInBrowser
 from .language import detect_language, is_confidently_english
 from .profile import load_profile, resolve_profile_path, titles_for_track
@@ -64,19 +67,39 @@ def _write_run_log(metadata: dict, status: str, report: dict | None = None, erro
     (log_dir / "latest_run.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _print_jobs(jobs: list[dict], console: Console, title: str = "Collected postings") -> None:
+def _saved_analyses() -> dict[str, tuple[int, str]]:
+    """Score and verdict per job ID from earlier AI analyses, if any were run."""
+    if not STORE_PATH.exists():
+        return {}
+    with sqlite3.connect(STORE_PATH) as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_analyses'").fetchone()
+        if not exists:
+            return {}
+        return {str(job_id): (score, verdict)
+                for job_id, score, verdict in db.execute("SELECT job_id, score, verdict FROM job_analyses")}
+
+
+def _print_jobs(jobs: list[dict], console: Console, title: str = "Collected postings",
+                analyses: dict[str, tuple[int, str]] | None = None) -> None:
     table = Table(title=title, box=box.ROUNDED, show_lines=True)
     table.add_column("#", style="dim", width=3)
     table.add_column("Job", style="bold", min_width=22)
     table.add_column("Company", min_width=14)
     table.add_column("Location", min_width=14)
     table.add_column("Status", width=12)
+    if analyses:
+        table.add_column("Score", justify="right", width=5)
+        table.add_column("Verdict", width=8)
     for index, item in enumerate(jobs, start=1):
         details = item.get("details") or {}
-        table.add_row(str(index), details.get("title") or item.get("title") or "Unknown",
-                      details.get("company") or item.get("company") or "Unknown",
-                      details.get("location") or item.get("location") or "Unknown",
-                      item.get("status", "collected"))
+        row = [str(index), details.get("title") or item.get("title") or "Unknown",
+               details.get("company") or item.get("company") or "Unknown",
+               details.get("location") or item.get("location") or "Unknown",
+               item.get("status", "collected")]
+        if analyses:
+            score, verdict = analyses.get(str(item.get("job_id")), ("", ""))
+            row += [str(score), verdict]
+        table.add_row(*row)
     console.print(table)
     for item in jobs:
         details = item.get("details") or {}
@@ -85,24 +108,77 @@ def _print_jobs(jobs: list[dict], console: Console, title: str = "Collected post
             console.print(" · ".join(details["warnings"]), style="yellow dim")
 
 
+def _load_profile_text(parser: argparse.ArgumentParser) -> tuple[str, str]:
+    """The personal profile if present, otherwise the fictional example (with a note)."""
+    profile_path, is_example = resolve_profile_path(ROOT_DIR)
+    if is_example:
+        print(f"Note: candidate_profile.md not found; using the fictional {profile_path.name}. "
+              "Copy it to candidate_profile.md and add your own details.")
+    try:
+        return load_profile(profile_path), profile_path.name
+    except FileNotFoundError as exc:
+        parser.error(str(exc))
+
+
+VERDICT_STYLE = {"apply": "bold green", "consider": "yellow", "reject": "red"}
+
+
+def _run_ai_analysis(args: argparse.Namespace, parser: argparse.ArgumentParser, console: Console) -> None:
+    """Score saved postings that have no analysis yet with Claude, then print and save a ranked report."""
+    load_env()
+    profile_text, profile_name = _load_profile_text(parser)
+    console.print(f"AI analysis with [bold]{escape(args.model)}[/] (effort {args.effort}) against {profile_name}; "
+                  f"up to {args.analysis_limit} posting(s).", style="cyan")
+    status = console.status("Preparing AI analysis…", spinner="dots")
+    status.start()
+    try:
+        results = ai_analysis.run_analysis(STORE_PATH, profile_text, model=args.model, limit=args.analysis_limit,
+                                           reanalyze=args.reanalyze, effort=args.effort, progress=status.update)
+    except ai_analysis.AnalysisError as exc:
+        status.stop()
+        Console(stderr=True).print(f"AI analysis stopped: {escape(str(exc))}", style="bold red")
+        raise SystemExit(1) from exc
+    status.stop()
+    if not results["analyzed"] and not results["errors"]:
+        console.print("No saved postings are waiting for analysis.")
+        return
+    table = Table(title="AI analysis (best first)", box=box.ROUNDED, show_lines=True)
+    for name, options in (("Score", {"justify": "right", "width": 5}), ("Verdict", {"width": 8}),
+                          ("Job", {"style": "bold", "min_width": 18}), ("Company", {"min_width": 12}),
+                          ("Location", {"min_width": 12}), ("Summary", {"min_width": 30}), ("Link", {})):
+        table.add_column(name, **options)
+    for item in results["analyzed"]:
+        verdict = item["verdict"]
+        table.add_row(str(item["score"]), f"[{VERDICT_STYLE.get(verdict, '')}]{verdict}[/]",
+                      *(escape(text) for text in (
+                          item.get("title") or "", item.get("company") or "",
+                          " · ".join(filter(None, [item.get("location"), item.get("workplace_type")])),
+                          item["summary"], item.get("url") or "")))
+    console.print(table)
+    rejected = sum(item["verdict"] == "reject" for item in results["analyzed"])
+    console.print(f"Analyzed: [bold]{len(results['analyzed'])}[/] · Rejected by profile rules: {rejected} · "
+                  f"Errors: {len(results['errors'])}")
+    for error in results["errors"]:
+        console.print(escape(f"Not analyzed: {error.get('title') or error['job_id']}: {error['error']}"), style="yellow")
+    report_path = ROOT_DIR / "run_logs" / "latest_analysis.md"
+    ai_analysis.write_report(results, report_path)
+    console.print(f"Analysis report: [cyan]{report_path.relative_to(ROOT_DIR)}[/]")
+
+
 def _resolve_queries(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tuple[list[str], str]:
     """Build one search query per title. Without titles or keywords, use every profile title."""
     keywords = [word.strip() for word in args.keywords if word.strip()]
     titles = [title.strip() for title in (args.title or []) if title.strip()]
     if not titles and not keywords:
-        profile_path, is_example = resolve_profile_path(ROOT_DIR)
-        if is_example:
-            print(f"Note: candidate_profile.md not found; using the fictional {profile_path.name}. "
-                  "Copy it to candidate_profile.md and add your own titles.")
+        profile, profile_name = _load_profile_text(parser)
         try:
-            profile = load_profile(profile_path)
             for track in ("ai_automation", "cybersecurity"):
                 for title in titles_for_track(profile, track):
                     if title.casefold() not in {t.casefold() for t in titles}:
                         titles.append(title)
-        except (FileNotFoundError, ValueError) as exc:
+        except ValueError as exc:
             parser.error(str(exc))
-        print(f"Using {len(titles)} title(s) from {profile_path.name}: {', '.join(titles)}")
+        print(f"Using {len(titles)} title(s) from {profile_name}: {', '.join(titles)}")
     queries = [_query_text(title, keywords) for title in titles] if titles else [_query_text(None, keywords)]
     queries = list(dict.fromkeys(query for query in queries if query))
     if not queries:
@@ -128,16 +204,33 @@ def main() -> None:
     parser.add_argument("--list-saved", action="store_true", help="List locally saved postings without opening Chrome")
     parser.add_argument("--retry-failed", action="store_true",
                         help="Explicitly retry detail collection for previously failed postings in these searches")
+    ai = parser.add_argument_group("AI analysis with Claude (optional; needs pip install -e \".[ai]\")")
+    ai.add_argument("--analyze", action="store_true",
+                    help="Score saved postings that have no analysis yet against the candidate profile, without opening Chrome")
+    ai.add_argument("--with-analysis", action="store_true",
+                    help="Collect as usual, then analyze the new (and any other unanalyzed) postings")
+    ai.add_argument("--model", default=ai_analysis.DEFAULT_MODEL,
+                    help=f"Claude model for analysis (default: {ai_analysis.DEFAULT_MODEL})")
+    ai.add_argument("--effort", choices=("low", "medium", "high"), default=ai_analysis.DEFAULT_EFFORT,
+                    help=f"Reasoning effort for analysis (default: {ai_analysis.DEFAULT_EFFORT})")
+    ai.add_argument("--analysis-limit", type=int, default=50,
+                    help="Maximum postings to analyze in one run, newest first (default: 50)")
+    ai.add_argument("--reanalyze", action="store_true", help="Analyze postings again even if they already have a result")
     args = parser.parse_args()
+    if args.analysis_limit < 1:
+        parser.error("--analysis-limit must be at least 1.")
     store = JobStore(STORE_PATH)
     console = Console()
     if args.list_saved:
         saved = store.all_jobs()
         if saved:
-            _print_jobs(saved, console, "All saved postings")
+            _print_jobs(saved, console, "All saved postings", analyses=_saved_analyses())
         else:
             console.print("No postings have been saved yet.")
         console.print(f"Local history: [cyan]{STORE_PATH.relative_to(ROOT_DIR)}[/]")
+        return
+    if args.analyze:
+        _run_ai_analysis(args, parser, console)
         return
     if args.max_results < 1:
         parser.error("--max-results must be at least 1.")
@@ -150,14 +243,16 @@ def main() -> None:
         "started_at": datetime.now(timezone.utc).isoformat(),
         "search_request": {"queries": queries, "keywords": args.keywords, "location": location,
                            "max_results": limit, "posted_within": posted_within,
-                           "english_only": not args.include_non_english, "analysis": "paused"},
+                           "english_only": not args.include_non_english,
+                           "analysis": "after collection" if args.with_analysis else "not requested"},
     }
     _write_run_log(metadata, "running")
     console.print(Panel.fit(
         f"[bold]Searches:[/] {len(queries)} ({'; '.join(queries)})\n[bold]Location:[/] {location}\n"
         f"[bold]New postings:[/] up to {limit} per search\n"
         f"[bold]Posted within:[/] {posted_within.replace('_', ' ')}\n"
-        f"[bold]English only:[/] {'no' if args.include_non_english else 'yes'}\n[bold]AI analysis:[/] paused",
+        f"[bold]English only:[/] {'no' if args.include_non_english else 'yes'}\n[bold]AI analysis:[/] "
+        f"{'after collection (' + args.model + ')' if args.with_analysis else 'off (use --with-analysis)'}",
         title="LinkedIn Job Collection", border_style="cyan", box=box.ROUNDED
     ))
     console.print("The Playwright Extension will ask which Chrome tabs to share. Select your LinkedIn tab.", style="dim")
@@ -250,8 +345,9 @@ def main() -> None:
         progress.stop()
         message = str(exc)
         _write_run_log(metadata, "failed", report=build_report(), error=message)
-        console.print(f"Collection stopped: {message}", style="bold red", stderr=True)
-        console.print("No AI analysis was run.", style="dim", stderr=True)
+        Console(stderr=True).print(f"Collection stopped: {escape(message)}", style="bold red")
+        if args.with_analysis:
+            Console(stderr=True).print("No AI analysis was run because collection stopped.", style="dim")
         raise SystemExit(1) from exc
 
     progress.stop()
@@ -267,7 +363,8 @@ def main() -> None:
     console.print(f"Filtered by language: [bold]{len(language_filtered)}[/]")
     console.print(f"Persistent history: [cyan]{STORE_PATH.relative_to(ROOT_DIR)}[/]")
     console.print("Run report: [cyan]run_logs/latest_run.md[/] · [cyan]run_logs/latest_run.json[/]")
-    console.print("AI analysis remains paused.", style="dim")
+    if args.with_analysis:
+        _run_ai_analysis(args, parser, console)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,19 @@
 # LinkedIn Job Analyzer Agent — MVP Specification
 
-## Current implementation phase
+## Current implementation
 
-AI analysis and ranking are currently paused. The active phase is LinkedIn job collection only: for each target title, collect at most 10 new postings within the selected posting-date range (default: past 24 hours), save English-language postings locally, and skip previously collected or language-filtered LinkedIn job IDs on later runs. Non-English and uncertain-language postings are not saved; only their IDs and language-filter metadata are retained to avoid revisiting them. No AI provider is called in this phase. The analysis sections below remain the future target, not current runtime behavior.
+Collection and AI analysis are separate steps.
+
+- **Collection** (`job-analyzer`): for each target title, collect at most 10 new postings within the selected posting-date range (default: past 24 hours), save English-language postings locally, and skip previously collected or language-filtered LinkedIn job IDs on later runs. Non-English and uncertain-language postings are not saved; only their IDs and language-filter metadata are retained. Collection never calls an AI service.
+- **AI analysis** (`job-analyzer --analyze`, or `--with-analysis` after collection; module `job_analyzer/ai_analysis.py`): optional, needs the `ai` extra and the user's own Anthropic credentials. Python, not the model, picks the postings: each saved posting without an analysis is sent to Claude (default `claude-opus-5-5`, effort `medium`) in its own request, together with the candidate profile (prompt-cached across the run). The response is constrained by a JSON schema (`output_config.format`) to: score 0–10, verdict `apply|consider|reject`, track, seniority, summary, reasons, gaps, flags and hard-rule violations. A posting that breaks a hard rule of the profile gets `reject`. Server-side refusal fallback is enabled; a refused, truncated or invalid response is recorded as "not analyzed" instead of being guessed. Results are stored in the `job_analyses` SQLite table and a ranked report is written to `run_logs/latest_analysis.md`.
+
+The sections below record the original, larger tool-calling design. Its goals (evidence-based scoring, explicit constraint checks, no LinkedIn write actions, page text treated as untrusted data) still apply; the implemented analysis is the simpler per-posting pipeline described above.
 
 ## 1. Purpose
 
-Build a local agent that searches LinkedIn Jobs using a job title and/or keywords plus a location, collects at most 10 relevant postings, extracts structured details with Python and Playwright, and analyzes and ranks them against a separate `candidate_profile.md` using an OpenAI model with tool calling.
+Build a local agent that searches LinkedIn Jobs using a job title and/or keywords plus a location, collects at most 10 relevant postings, extracts structured details with Python and Playwright, and analyzes and ranks them against a separate `candidate_profile.md` using an LLM.
 
-This document records the desired full agent and the temporarily active collection-only phase. The codebase implements the collection phase; AI analysis and ranking are future work until resumed by the user.
+This document records the original full-agent design; see Current implementation above for what the code does today.
 
 ## 2. Confirmed scope and decisions
 
@@ -16,7 +21,7 @@ This document records the desired full agent and the temporarily active collecti
 - Location is a required search input (for example, a country/city or `Remote`; these are examples, not user preferences).
 - Analyze no more than 10 relevant postings per run.
 - Use Python for orchestration and Playwright for browser interaction and structured extraction.
-- Use OpenAI tool calling for agent orchestration and an LLM for job analysis and ranking.
+- Use an LLM for job analysis and ranking (implemented with Claude through the Anthropic API).
 - Keep candidate data in a separate `candidate_profile.md` file.
 - The active collection phase stores durable job history in a local SQLite database so future searches can skip known job IDs.
 - Do not implement code as part of this stage.
@@ -42,7 +47,7 @@ User query + candidate_profile.md
        (validation, orchestration,
         limits, retries, reporting)
           /                 \
- OpenAI tool calling     Playwright tools
+ LLM analysis           Playwright tools
  analysis / ranking      LinkedIn Jobs UI
           \                 /
        normalized job records
@@ -55,7 +60,7 @@ User query + candidate_profile.md
 - **Local CLI:** gathers title/keywords and optional result limit; defaults location to Barcelona, Catalonia, Spain (overridable with `--location`); uses Rich for a live colored activity indicator and formatted result cards, then prints a short paragraph for each posting.
 - **Python orchestrator:** owns input validation, tool dispatch, maximum-result enforcement, deduplication, logging, and final report formatting.
 - **Playwright browser adapter:** connects through the official Playwright Extension to user-selected tabs in the user's existing Chrome profile, reusing the authorized LinkedIn session. It searches and reads pages only; it returns observed text and extracted fields and does not invent missing fields.
-- **AI tool-calling layer:** uses the OpenAI-compatible Responses API to call declared tools, request analysis, and rank the bounded set. OpenRouter free models are the default provider; direct OpenAI configuration is optional. The model does not directly control the browser.
+- **AI analysis layer:** Claude through the Anthropic API scores each posting with structured output; ranking is done in Python from the scores. The model does not control the browser.
 - **Candidate profile loader:** reads the local Markdown profile and supplies only relevant profile content to the analysis call.
 - **Report renderer:** presents results, evidence, eligibility checks, and data-quality warnings in the terminal and updates `run_logs/latest_run.md` and `.json` with live progress and the latest structured report.
 
@@ -140,7 +145,7 @@ A posting that fails an explicit deal-breaker must not receive an `apply` recomm
 
 ## 6. Tool contracts
 
-Tools are exposed to the OpenAI tool-calling layer as function schemas. The Python runner executes them and validates results. Names below are stable proposed contracts; implementation details may evolve without changing their purpose.
+Tools are exposed to an LLM tool-calling layer as function schemas. The Python runner executes them and validates results. Names below are stable proposed contracts; implementation details may evolve without changing their purpose.
 
 ### `search_jobs`
 
@@ -210,7 +215,7 @@ Tools are exposed to the OpenAI tool-calling layer as function schemas. The Pyth
 - **Partial page or missing fields:** keep the posting with nulls and warnings if enough identity data exists; otherwise skip it and report the count skipped.
 - **Transient browser/network failure:** retry a bounded number of times with backoff; stop on persistent errors and preserve already collected results.
 - **Duplicate results:** deduplicate by job ID or canonical URL before counting toward the limit.
-- **OpenAI/API failure or malformed tool arguments:** validate and retry only within the configured limit; if analysis fails, return collected job facts without match scores and identify the failure.
+- **AI API failure or malformed tool arguments:** validate and retry only within the configured limit; if analysis fails, return collected job facts without match scores and identify the failure.
 - **Invalid model ranking:** validate IDs and count; use deterministic score ordering as fallback and disclose that fallback.
 - **Rate limiting:** pause according to the response where possible; do not increase request rate to work around limits.
 - **Cancellation:** stop promptly and return completed work with a clear partial-results marker.
@@ -223,7 +228,7 @@ The MVP is acceptable when all of the following hold:
 2. Search results are collected from LinkedIn Jobs through Playwright, deduplicated, and never exceed 10 per run.
 3. Each collected posting has a source URL and structured fields; unavailable fields remain explicitly missing rather than guessed.
 4. The system reads candidate facts from `candidate_profile.md` separately from the application specification and chooses only the candidate track relevant to the search.
-5. OpenAI tool calling invokes only declared tools, and Python validates tool arguments and enforces the result cap.
+5. LLM tool calling (if used) invokes only declared tools, and Python validates tool arguments and enforces the result cap.
 6. Each posting receives an evidence-grounded analysis against the relevant profile track, including a score, recommendation, strengths, gaps, unknowns, and eligibility status against explicit candidate constraints—or an explicit unavailable-analysis state. Ambiguous track selection is clarified before scoring.
 7. The final report ranks the collected postings, explains the ranking at a useful level, includes links, and communicates partial data, confidence limits, and any failed or unresolved candidate constraints. It is printed in the terminal and saved to `run_logs/latest_run.md` and `.json`.
 8. Login failures, empty results, partial extraction, API failures, malformed tool output, and rate limits produce understandable outcomes without losing already completed work.
@@ -236,7 +241,7 @@ The MVP is acceptable when all of the following hold:
 - Which filters should be supported in the first implementation?
 - The MVP prints a Markdown-style report in the terminal; file export can be added later.
 - What scoring weights and minimum score thresholds should be used? Until confirmed, use transparent, documented defaults and avoid presenting thresholds as user preferences.
-- What OpenAI model and tool-loop limits should be configured?
+- Resolved: Claude (`claude-opus-5-5` by default, `--model` to change), one request per posting, no tool loop.
 - What locale/language should the final report use?
 
 ## 12. Active collection-phase acceptance criteria
